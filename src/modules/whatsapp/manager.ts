@@ -50,7 +50,7 @@ export class WhatsAppManager {
             }
 
             const instance = new WhatsAppInstance(session.sessionId, session.userId, this.io);
-            instance.onRemovedFromManager = () => this.removeInstance(session.sessionId);
+            instance.onRemovedFromManager = () => this.removeInstance(session.sessionId, instance);
             this.sessions.set(session.sessionId, instance);
             await instance.init();
             started++;
@@ -96,9 +96,11 @@ export class WhatsAppManager {
     }
 
     /** Remove instance from memory manager (cleanup after stop/logout) */
-    public removeInstance(sessionId: string) {
+    // `which` = only remove that exact instance: a late close event from a stopped instance used to remove the
+    // NEW instance of the same session, which then ran on unseen and fought the next one for the login.
+    public removeInstance(sessionId: string, which?: WhatsAppInstance) {
         const inst = this.sessions.get(sessionId);
-        if (inst) {
+        if (inst && (!which || inst === which)) {
             logger.info("Manager", `Removing session ${sessionId} from memory.`);
             this.sessions.delete(sessionId);
         }
@@ -142,7 +144,8 @@ export class WhatsAppManager {
         let instance = this.sessions.get(sessionId);
         if (!instance) {
             instance = new WhatsAppInstance(sessionId, session.userId, this.io!);
-            instance.onRemovedFromManager = () => this.removeInstance(sessionId);
+            const created = instance;
+            instance.onRemovedFromManager = () => this.removeInstance(sessionId, created);
             this.sessions.set(sessionId, instance);
         } else {
             // Reset stopped flag for retry

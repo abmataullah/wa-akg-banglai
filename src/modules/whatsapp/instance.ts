@@ -18,7 +18,12 @@ import { antispam } from "./antispam";
 import { logger } from "@/lib/logger";
 import { isInteractiveContent, handleInteractiveMessageDispatch } from "./interactive";
 
-const MAX_RECONNECT_ATTEMPTS = 3;
+// Shomoy 2026-12-01: never auto-stop a linked session on an unexpected drop (it stayed down until someone restarted
+// the gateway). Retry with backoff 3 s, 6 s, 12 s ... up to 5 min, forever; only a real logout needs a new QR.
+const RECONNECT_BASE_MS = 3000;
+const RECONNECT_MAX_MS = 5 * 60 * 1000;
+const STABLE_MS = 60 * 1000; // a connection that lasted this long resets the backoff
+let baileysVersion: any = null; // fetched once, not from GitHub on every reconnect
 
 export class WhatsAppInstance {
     socket: WASocket | null = null;
@@ -34,6 +39,8 @@ export class WhatsAppInstance {
 
     isStopped: boolean = false;
     private reconnectCount: number = 0;
+    private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    private initializing = false;
     /** Called when instance auto-stops or logs out — lets manager remove it from Map */
     onRemovedFromManager: (() => void) | null = null;
 
@@ -44,6 +51,23 @@ export class WhatsAppInstance {
     }
 
     async init() {
+        // One socket per session: a Start/Restart pressed while a retry was pending used to open a second socket with
+        // the same login; the two replaced each other every few seconds (endless disconnect loop).
+        if (this.initializing) return;
+        this.initializing = true;
+        try {
+            await this.openSocket();
+        } finally {
+            this.initializing = false;
+        }
+    }
+
+    private async openSocket() {
+        if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+        const old = this.socket;
+        this.socket = null;
+        if (old) { try { old.end(undefined); } catch { /* already closed */ } }
+
         const sessionData = await prisma.session.findUnique({
             where: { sessionId: this.sessionId },
             include: { botConfig: true }
@@ -56,10 +80,10 @@ export class WhatsAppInstance {
         const botConfig = (sessionData as any)?.botConfig;
 
         const { state, saveCreds } = await usePrismaAuthState(this.sessionId);
-        const { version } = await fetchLatestBaileysVersion();
+        if (!baileysVersion) baileysVersion = (await fetchLatestBaileysVersion()).version;
 
         this.socket = makeWASocket({
-            version,
+            version: baileysVersion,
             logger: pino({ level: process.env.BAILEYS_LOG_LEVEL || "error" }) as any,
             printQRInTerminal: false,
             auth: {
@@ -107,6 +131,7 @@ export class WhatsAppInstance {
         this.socket.ev.on("creds.update", saveCreds);
 
         this.socket.ev.on("connection.update", async (update) => {
+            if (this.socket !== sock) return; // event from a replaced socket
             await this.handleConnectionUpdate(update);
         });
     }
@@ -133,6 +158,7 @@ export class WhatsAppInstance {
             if (connection === "close") {
                 const code = (lastDisconnect?.error as any)?.output?.statusCode;
                 const isLoggedOut = code === DisconnectReason.loggedOut;
+                logger.warn("Instance", `Session ${this.sessionId} closed (code ${code ?? "none"}: ${String((lastDisconnect?.error as any)?.message || "").slice(0, 120)})`);
 
                 if (isLoggedOut) {
                     // Logged out: stop permanently, remove from memory
@@ -175,52 +201,32 @@ export class WhatsAppInstance {
 
                     // Remove from memory manager
                     const { waManager } = require("./manager");
-                    waManager.removeInstance(this.sessionId);
+                    waManager.removeInstance(this.sessionId, this);
                     return;
                 }
 
-                // Unexpected disconnect: retry with limit
+                // Unexpected disconnect: retry forever with backoff
+                if (this.startTime && Date.now() - this.startTime.getTime() > STABLE_MS) this.reconnectCount = 0;
                 this.reconnectCount++;
-                const remaining = MAX_RECONNECT_ATTEMPTS - this.reconnectCount + 1;
-
-                if (remaining > 0) {
-                    this.status = "DISCONNECTED";
-                    this.io?.to(this.sessionId).emit("connection.update", { status: "DISCONNECTED", qr: null });
-                    await prisma.session.update({
-                        where: { sessionId: this.sessionId },
-                        data: { status: "DISCONNECTED", qr: null }
-                    }).catch(() => {});
-
-                    logger.warn("Instance",
-                        `Session ${this.sessionId} disconnected. Reconnecting (${this.reconnectCount}/${MAX_RECONNECT_ATTEMPTS})...`
-                    );
-                    setTimeout(() => {
-                        if (!this.isStopped) this.init();
-                    }, 3000);
-                } else {
-                    // Max retries exceeded — auto-stop
-                    this.status = "STOPPED";
-                    this.socket = null;
-                    this.reconnectCount = 0;
-                    this.isStopped = true; // prevent further retries
-                    this.io?.to(this.sessionId).emit("connection.update", { status: "STOPPED", qr: null });
-
-                    await prisma.session.update({
-                        where: { sessionId: this.sessionId },
-                        data: { status: "STOPPED", qr: null }
-                    }).catch(() => {});
-                    logger.error("Instance",
-                        `Session ${this.sessionId} max reconnects (${MAX_RECONNECT_ATTEMPTS}) reached. Auto-stopped.`
-                    );
-
-                    // Remove from memory manager
-                    this.onRemovedFromManager?.();
-                }
+                const delay = Math.min(RECONNECT_BASE_MS * 2 ** Math.min(this.reconnectCount - 1, 10), RECONNECT_MAX_MS);
+                this.status = "DISCONNECTED";
+                this.io?.to(this.sessionId).emit("connection.update", { status: "DISCONNECTED", qr: null });
+                await prisma.session.update({
+                    where: { sessionId: this.sessionId },
+                    data: { status: "DISCONNECTED", qr: null }
+                }).catch(() => {});
+                logger.warn("Instance",
+                    `Session ${this.sessionId} disconnected. Reconnecting (attempt ${this.reconnectCount}) in ${Math.round(delay / 1000)}s...`
+                );
+                if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+                this.reconnectTimer = setTimeout(() => {
+                    this.reconnectTimer = null;
+                    if (!this.isStopped) this.init();
+                }, delay);
             }
 
             if (connection === "open") {
-                // Connected — reset reconnect count
-                this.reconnectCount = 0;
+                // Connected; the backoff resets only after STABLE_MS (see close handler)
                 this.isStopped = false;
                 this.status = "CONNECTED";
                 this.qr = null;
@@ -284,6 +290,7 @@ export class WhatsAppInstance {
     /** Clean shutdown without triggering reconnect */
     async shutdown() {
         this.isStopped = true;
+        if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
         this.socket?.end(undefined);
         this.socket = null;
         this.reconnectCount = 0;
