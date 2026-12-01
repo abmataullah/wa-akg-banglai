@@ -22,7 +22,7 @@ RUN npx prisma generate && npm run build
 # Strip devDeps from node_modules after build
 # tsx needed at runtime, kept explicitly
 # keep the pinned prisma CLI: the start command runs `npx prisma db push`, which would otherwise download Prisma 8
-RUN npm prune --omit=dev && npm install --no-save --legacy-peer-deps tsx typescript prisma@5.22.0
+RUN npm prune --omit=dev && NODE_ENV=development npm install --no-save --legacy-peer-deps tsx typescript prisma@5.22.0
 
 # Production image
 FROM node:26-alpine AS runner
