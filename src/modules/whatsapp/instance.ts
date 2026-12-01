@@ -1,6 +1,7 @@
 import makeWASocket, {
     DisconnectReason,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore,
     WASocket,
     ConnectionState
@@ -23,7 +24,26 @@ import { isInteractiveContent, handleInteractiveMessageDispatch } from "./intera
 const RECONNECT_BASE_MS = 3000;
 const RECONNECT_MAX_MS = 5 * 60 * 1000;
 const STABLE_MS = 60 * 1000; // a connection that lasted this long resets the backoff
-let baileysVersion: any = null; // fetched once, not from GitHub on every reconnect
+// WhatsApp refuses outdated client versions with code 405 before any QR (2026-12-01: every session down for hours with
+// a version cached at start). Use WhatsApp Web's live version, re-check every 6 h, and drop the cache on a 405.
+const VERSION_TTL_MS = 6 * 60 * 60 * 1000;
+let waVersion: any = null;
+let waVersionAt = 0;
+async function currentVersion() {
+    if (waVersion && Date.now() - waVersionAt < VERSION_TTL_MS) return waVersion;
+    for (const fetchVersion of [fetchLatestWaWebVersion, fetchLatestBaileysVersion]) {
+        try {
+            const r: any = await fetchVersion({});
+            if (r?.version && r.isLatest !== false) { // on failure these return the bundled version with isLatest false
+                waVersion = r.version;
+                waVersionAt = Date.now();
+                logger.info("Instance", `WhatsApp version ${waVersion.join(".")}`);
+                return waVersion;
+            }
+        } catch { /* try the next source */ }
+    }
+    return waVersion ?? undefined; // undefined = the library's bundled version
+}
 
 export class WhatsAppInstance {
     socket: WASocket | null = null;
@@ -80,10 +100,10 @@ export class WhatsAppInstance {
         const botConfig = (sessionData as any)?.botConfig;
 
         const { state, saveCreds } = await usePrismaAuthState(this.sessionId);
-        if (!baileysVersion) baileysVersion = (await fetchLatestBaileysVersion()).version;
+        const version = await currentVersion();
 
         this.socket = makeWASocket({
-            version: baileysVersion,
+            version,
             logger: pino({ level: process.env.BAILEYS_LOG_LEVEL || "error" }) as any,
             printQRInTerminal: false,
             auth: {
@@ -159,6 +179,7 @@ export class WhatsAppInstance {
                 const code = (lastDisconnect?.error as any)?.output?.statusCode;
                 const isLoggedOut = code === DisconnectReason.loggedOut;
                 logger.warn("Instance", `Session ${this.sessionId} closed (code ${code ?? "none"}: ${String((lastDisconnect?.error as any)?.message || "").slice(0, 120)})`);
+                if (code === 405) waVersionAt = 0; // refused client version: fetch WhatsApp's current one on the next try
 
                 if (isLoggedOut) {
                     // Logged out: stop permanently, remove from memory
