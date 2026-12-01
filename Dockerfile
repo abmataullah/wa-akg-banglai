@@ -12,7 +12,8 @@ ENV NEXTAUTH_SECRET="build_secret_must_be_at_least_32_characters_long_for_nextjs
 # Dependency layer — cache-friendly: only rerun when package*.json changes
 COPY package*.json ./
 COPY prisma ./prisma/
-RUN npm ci --legacy-peer-deps && npm cache clean --force
+# NODE_ENV=production above would skip devDependencies (prisma CLI); npx then fetched Prisma 8 and the build failed
+RUN npm ci --legacy-peer-deps --include=dev && npm cache clean --force
 
 # Source & build
 COPY . .
@@ -20,7 +21,8 @@ RUN npx prisma generate && npm run build
 
 # Strip devDeps from node_modules after build
 # tsx needed at runtime, kept explicitly
-RUN npm prune --omit=dev && npm install --no-save tsx typescript
+# keep the pinned prisma CLI: the start command runs `npx prisma db push`, which would otherwise download Prisma 8
+RUN npm prune --omit=dev && npm install --no-save --legacy-peer-deps tsx typescript prisma@5.22.0
 
 # Production image
 FROM node:26-alpine AS runner
